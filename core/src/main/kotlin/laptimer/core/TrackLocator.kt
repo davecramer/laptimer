@@ -75,3 +75,82 @@ object TrackSetup {
         return normalizeDeg(Math.toDegrees(kotlin.math.atan2(x, y)))
     }
 }
+
+/**
+ * Makes a track from OpenStreetMap where the car is, when no saved track
+ * is near: the circuit it is at, with the start/finish line where a mapper
+ * marked it.
+ */
+object TrackDiscovery {
+    /** Half the side of the square searched around the car. */
+    const val SEARCH_RADIUS_M = 2_500.0
+
+    /** Closer than this to the outline counts as driving on it, to read the direction from. */
+    const val ON_TRACK_M = 25.0
+
+    /** Slower than this, GPS heading is too noisy to give the driving direction. */
+    const val MIN_SPEED_MPS = 8.0
+
+    fun searchBounds(p: LatLon, radiusM: Double = SEARCH_RADIUS_M): Bounds {
+        val sw = offset(offset(p, 180.0, radiusM), 270.0, radiusM)
+        val ne = offset(offset(p, 0.0, radiusM), 90.0, radiusM)
+        return Bounds(sw.lat, sw.lon, ne.lat, ne.lon)
+    }
+
+    sealed interface Result {
+        data class Found(val track: Track, val candidate: OsmTrackCandidate) : Result
+
+        /** A circuit with a marked start/finish is here, but the map doesn't say which way it runs. */
+        data class NeedsDriving(val candidate: OsmTrackCandidate) : Result
+
+        /** Tracks are mapped here, but none can time laps yet: [names] lists them. */
+        data class NoStartFinish(val names: List<String>) : Result
+        data object NoneNearby : Result
+    }
+
+    /**
+     * Picks the circuit for [fix] from [candidates]: the nearest within
+     * [rangeM] that is a closed loop with a start/finish marker. Where the
+     * ways aren't tagged one-way, the line's direction comes from the car's
+     * heading once it drives on the circuit.
+     */
+    fun choose(
+        candidates: List<OsmTrackCandidate>,
+        fix: GpsFix,
+        rangeM: Double = TrackLocator.DEFAULT_RANGE_M,
+    ): Result {
+        val p = LatLon(fix.latitudeDeg, fix.longitudeDeg)
+        val near = candidates
+            .mapNotNull { c -> snapToPolylines(p, c.polylines)?.let { c to it.distanceM } }
+            .filter { it.second <= rangeM }
+            .sortedBy { it.second }
+            .map { it.first }
+        if (near.isEmpty()) return Result.NoneNearby
+        val timeable = near.firstOrNull { c ->
+            c.startFinish != null && TrackLoop.find(c.polylines, directed = c.drivingDirectionKnown) != null
+        } ?: return Result.NoStartFinish(near.map { it.name ?: "an unnamed track" }.distinct())
+        var line = TrackSetup.startFinishLine(timeable) ?: return Result.NoStartFinish(listOfNotNull(timeable.name))
+        if (!timeable.drivingDirectionKnown) {
+            val snap = snapToPolylines(p, timeable.polylines)
+            val driving = snap != null && snap.distanceM <= ON_TRACK_M && fix.speedMps >= MIN_SPEED_MPS
+            if (!driving) return Result.NeedsDriving(timeable)
+            // The line faces the way the track is drawn; the car's heading says which way is driven.
+            val drawnAsDriven = angleBetween(fix.headingDeg, snap!!.segmentBearingDeg) < 90.0
+            if (!drawnAsDriven) line = line.flipped()
+        }
+        val track = Track(
+            name = timeable.name ?: "Track at %.4f, %.4f".format(timeable.startFinish!!.lat, timeable.startFinish.lon),
+            kind = TrackKind.CIRCUIT,
+            start = line,
+            outline = timeable.polylines,
+            outlineHasDirection = timeable.drivingDirectionKnown,
+            source = TrackSource(timeable.osmElements),
+        )
+        return Result.Found(track, timeable)
+    }
+
+    private fun angleBetween(a: Double, b: Double): Double {
+        val d = kotlin.math.abs(normalizeDeg(a) - normalizeDeg(b))
+        return if (d > 180.0) 360.0 - d else d
+    }
+}

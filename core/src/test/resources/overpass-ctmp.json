@@ -1,8 +1,8 @@
 {
   "version": 0.6,
-  "generator": "Overpass API 0.7.62.11 87bfad18",
+  "generator": "Overpass API 0.7.62.4 2390de5a",
   "osm3s": {
-    "timestamp_osm_base": "2026-11-22T11:11:41Z",
+    "timestamp_osm_base": "2026-11-28T11:17:25Z",
     "copyright": "The data included in this document is from www.openstreetmap.org. The data is made available under ODbL."
   },
   "elements": [
@@ -1174,6 +1174,24 @@
   "lon": -78.6739218,
   "tags": {
     "name": "Start"
+  }
+},
+{
+  "type": "way",
+  "id": 808839795,
+  "bounds": {
+    "minlat": 44.0414527,
+    "minlon": -78.6901980,
+    "maxlat": 44.0567383,
+    "maxlon": -78.6673021
+  },
+  "tags": {
+    "leisure": "sports_centre",
+    "name": "Canadian Tire Motorsport Park",
+    "old_name": "Mosport International Raceway",
+    "sport": "motor",
+    "wikidata": "Q171570",
+    "wikipedia": "en:Canadian Tire Motorsport Park"
   }
 }
 

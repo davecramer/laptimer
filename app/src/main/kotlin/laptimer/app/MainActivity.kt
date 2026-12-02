@@ -146,7 +146,7 @@ private fun DevicePicker(status: RecorderStatus) {
 
     Text("Track", style = MaterialTheme.typography.titleMedium)
     if (tracks.isEmpty()) Text("No tracks are ready. Add one in the Tracks tab to time laps.")
-    val options = listOf(RecordingService.AUTO_TRACK to "Automatic: the nearest saved track, found by GPS") +
+    val options = listOf(RecordingService.AUTO_TRACK to "Automatic: found by GPS, from saved tracks or OpenStreetMap") +
         tracks.map { it.id to it.name } + (null to "No track: record only")
     for ((id, label) in options) {
         Row(

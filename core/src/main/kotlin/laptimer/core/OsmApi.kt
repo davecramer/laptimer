@@ -20,6 +20,8 @@ import java.net.URLEncoder
 data class Bounds(val south: Double, val west: Double, val north: Double, val east: Double) {
     /** Length of the diagonal in meters. */
     val diagonalM: Double get() = distanceM(LatLon(south, west), LatLon(north, east))
+
+    fun contains(p: LatLon) = p.lat in south..north && p.lon in west..east
 }
 
 /** One possible track found in OpenStreetMap. */
@@ -57,6 +59,10 @@ class OsmException(message: String, cause: Throwable? = null) : IOException(mess
  *   (main track, pit lane, alternative layouts). Ways that share a node
  *   are joined into one candidate.
  * - `leisure=track` with a motor sport: the area or outline of the track.
+ *
+ * It also fetches the venue around them, a `leisure=sports_centre` or
+ * `stadium` for motor sport, whose name goes to a circuit whose own ways
+ * carry no circuit name.
  */
 object Overpass {
     private const val SPORTS = "motor|karting|motocross"
@@ -75,6 +81,11 @@ object Overpass {
             way.tracks["highway"="raceway"]->.raceways;
             node(w.raceways)(if:count_tags() > 0);
             out;
+            (
+              way["leisure"~"^(sports_centre|stadium)$"]["sport"~"$SPORTS"]["name"]$bbox;
+              relation["leisure"~"^(sports_centre|stadium)$"]["sport"~"$SPORTS"]["name"]$bbox;
+            );
+            out tags bb;
         """.trimIndent()
     }
 
@@ -91,9 +102,23 @@ object Overpass {
         val raceways = mutableListOf<OsmWay>()
         val result = mutableListOf<OsmTrackCandidate>()
         val markers = mutableMapOf<Long, Marker>()
+        val venues = mutableListOf<Venue>()
         for (e in root["elements"]?.jsonArray.orEmpty()) {
             val o = e.jsonObject
             val tags = o["tags"]?.jsonObject
+            // Venues come with only their tags and bounds.
+            val leisure = tags?.str("leisure")
+            if (leisure == "sports_centre" || leisure == "stadium") {
+                val b = o["bounds"] as? JsonObject
+                val bounds = b?.let {
+                    val south = it.dbl("minlat"); val west = it.dbl("minlon")
+                    val north = it.dbl("maxlat"); val east = it.dbl("maxlon")
+                    if (south == null || west == null || north == null || east == null) null else Bounds(south, west, north, east)
+                }
+                val name = tags.str("name")
+                if (bounds != null && name != null) venues += Venue(name, bounds)
+                continue
+            }
             when (o.str("type")) {
                 "node" -> {
                     val id = o.long("id") ?: continue
@@ -133,7 +158,18 @@ object Overpass {
             }
         }
         result += joinRaceways(raceways, markers)
-        return result.sortedByDescending { it.lengthM }
+        return result.map { c -> if (c.name != null) c else c.copy(name = venueName(c, venues)) }
+            .sortedByDescending { it.lengthM }
+    }
+
+    private class Venue(val name: String, val bounds: Bounds)
+
+    /** The smallest venue that holds most of [c]'s points. */
+    private fun venueName(c: OsmTrackCandidate, venues: List<Venue>): String? {
+        val points = c.polylines.flatten()
+        if (points.isEmpty()) return null
+        return venues.filter { v -> points.count { v.bounds.contains(it) } * 2 > points.size }
+            .minByOrNull { it.bounds.diagonalM }?.name
     }
 
     private class OsmWay(val id: Long, val name: String?, val nodes: List<Long>, val geometry: List<LatLon>, val oneway: Boolean)
@@ -353,3 +389,4 @@ class OsmClient(
 
 private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
 private fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
+private fun JsonObject.dbl(key: String): Double? = (this[key] as? JsonPrimitive)?.doubleOrNull

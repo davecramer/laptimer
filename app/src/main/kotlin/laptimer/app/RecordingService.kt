@@ -26,6 +26,9 @@ import laptimer.core.CanProfile
 import laptimer.core.CanProfiles
 import laptimer.core.LapTimer
 import laptimer.core.LatLon
+import laptimer.core.OsmTrackCandidate
+import laptimer.core.TrackDiscovery
+import laptimer.core.distanceM
 import laptimer.core.Track
 import laptimer.core.TrackLocator
 import laptimer.core.RaceBox
@@ -61,6 +64,14 @@ class RecordingService : Service(), RaceBoxConnection.Listener {
     /** Finding the track from GPS: the saved tracks to choose from, and when to look next. */
     private var autoTracks: List<Track>? = null
     private var nextTrackSearchNanos = 0L
+
+    // Looking in OpenStreetMap when no saved track is near. The request runs
+    // on its own thread; the answer is handled back on the background thread.
+    private val osmExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private var osmCandidates: List<OsmTrackCandidate>? = null
+    private var osmSearchedAt: LatLon? = null
+    private var osmBusy = false
+    private var nextOsmSearchNanos = 0L
     private var obd: ObdController? = null
     private val references: ReferenceStore by lazy { referenceStore(this) }
     private val recentTimes = ArrayDeque<Long>()
@@ -113,6 +124,7 @@ class RecordingService : Service(), RaceBoxConnection.Listener {
 
     override fun onDestroy() {
         handler.post { finish() }
+        osmExecutor.shutdownNow()
         // quitSafely runs the posted finish() before the thread exits.
         thread.quitSafely()
         super.onDestroy()
@@ -126,6 +138,7 @@ class RecordingService : Service(), RaceBoxConnection.Listener {
             ?.takeIf { it.problems().isEmpty() }
         autoTracks = if (trackId == AUTO_TRACK) saved else null
         nextTrackSearchNanos = 0L
+        nextOsmSearchNanos = 0L
         val file = try {
             newSessionFile()
         } catch (e: IOException) {
@@ -318,7 +331,7 @@ class RecordingService : Service(), RaceBoxConnection.Listener {
         status = status.copy(
             trackName = track.name,
             timing = lapTimer?.state,
-            trackFoundByGps = how == "gps",
+            trackFoundByGps = how == "gps" || how == "osm",
             trackSearch = null,
             otherTracks = others.filter { it.id != track.id },
         )
@@ -336,14 +349,83 @@ class RecordingService : Service(), RaceBoxConnection.Listener {
         nextTrackSearchNanos = nowNanos + TRACK_SEARCH_INTERVAL_NANOS
         val found = TrackLocator.nearby(tracks, LatLon(fix.latitudeDeg, fix.longitudeDeg))
         if (found.isEmpty()) {
-            status = status.copy(
-                trackSearch = "No saved track within ${(TrackLocator.DEFAULT_RANGE_M / 1000).toInt()} km. " +
-                    "Recording without timing; add the track in the Tracks tab to time this session later.",
-            )
+            discoverTrack(fix, nowNanos)
             return
         }
         val choices = found.map { TrackChoice(it.track.id, it.track.name, it.distanceM) }
         chooseTrack(found[0].track, "gps", choices)
+    }
+
+    /**
+     * With no saved track near, asks OpenStreetMap what is mapped around
+     * the car, and makes and saves a track from the circuit there. The
+     * answer is kept while the car stays in the area, so a circuit that
+     * needs driving to show its direction is not fetched again.
+     */
+    private fun discoverTrack(fix: laptimer.core.GpsFix, nowNanos: Long) {
+        val p = LatLon(fix.latitudeDeg, fix.longitudeDeg)
+        val cached = osmCandidates
+        val center = osmSearchedAt
+        if (cached != null && center != null && distanceM(center, p) < TrackDiscovery.SEARCH_RADIUS_M / 2) {
+            useCandidates(cached, fix)
+            return
+        }
+        if (osmBusy || nowNanos < nextOsmSearchNanos) return
+        osmBusy = true
+        status = status.copy(trackSearch = "No saved track here. Looking in OpenStreetMap...")
+        publish(status, force = true)
+        osmExecutor.execute {
+            val result = runCatching { osmClient.findTracks(TrackDiscovery.searchBounds(p)) }
+            handler.post {
+                osmBusy = false
+                // The session may have ended, or a track been picked, meanwhile.
+                if (log == null || lapTimer != null || autoTracks == null) return@post
+                result.onSuccess {
+                    osmCandidates = it
+                    osmSearchedAt = p
+                    useCandidates(it, fix)
+                }.onFailure {
+                    nextOsmSearchNanos = nowNanos + OSM_RETRY_NANOS
+                    status = status.copy(
+                        trackSearch = "No saved track here, and OpenStreetMap could not be reached. " +
+                            "Trying again in a minute. (${it.message})",
+                    )
+                }
+                publish(status, force = true)
+            }
+        }
+    }
+
+    private fun useCandidates(candidates: List<OsmTrackCandidate>, fix: laptimer.core.GpsFix) {
+        when (val r = TrackDiscovery.choose(candidates, fix)) {
+            is TrackDiscovery.Result.Found -> {
+                // Saved, so the next session here finds it straight away, and it can be checked in the Tracks tab.
+                val saved = try {
+                    trackStore(this).save(r.track)
+                    true
+                } catch (e: IOException) {
+                    false
+                }
+                autoTracks = autoTracks.orEmpty() + r.track
+                chooseTrack(r.track, "osm")
+                status = status.copy(
+                    trackSearch = "Made from OpenStreetMap, start/finish where it is marked (${r.candidate.startFinishTag}). " +
+                        if (saved) "Saved: check the line in the Tracks tab." else "It could not be saved.",
+                )
+            }
+            is TrackDiscovery.Result.NeedsDriving -> status = status.copy(
+                trackSearch = "Found ${r.candidate.name ?: "a circuit"} in OpenStreetMap. The map doesn't say which way " +
+                    "it runs, so timing starts once you drive onto it.",
+            )
+            is TrackDiscovery.Result.NoStartFinish -> status = status.copy(
+                trackSearch = "OpenStreetMap has ${r.names.joinToString(", ")} here, but no start/finish line marked. " +
+                    "Recording without timing; place the line in the Tracks tab to time this session later.",
+            )
+            TrackDiscovery.Result.NoneNearby -> status = status.copy(
+                trackSearch = "No track within ${(TrackLocator.DEFAULT_RANGE_M / 1000).toInt()} km, saved or in OpenStreetMap. " +
+                    "Recording without timing; add the track in the Tracks tab to time this session later.",
+            )
+        }
     }
 
     /** Switches to another saved track mid-session, for example another layout of the same circuit. */
@@ -470,6 +552,7 @@ class RecordingService : Service(), RaceBoxConnection.Listener {
         /** Pass as the track to find it from the car's GPS position. */
         const val AUTO_TRACK = "auto"
         private const val TRACK_SEARCH_INTERVAL_NANOS = 10_000_000_000L
+        private const val OSM_RETRY_NANOS = 60_000_000_000L
         private const val EXTRA_ADDRESS = "address"
         private const val EXTRA_NAME = "name"
         private const val EXTRA_TRACK_ID = "trackId"

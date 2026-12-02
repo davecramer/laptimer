@@ -200,18 +200,19 @@ class OsmRealDataTest {
     fun theQueryAsksForTaggedNodesOnTheRaceways() {
         val q = Overpass.query(Bounds(36.5, -121.8, 36.6, -121.7))
         assertTrue(q.contains("node(w.raceways)"), q)
+        assertTrue(q.contains("sports_centre"), q)
     }
 }
 
-/** Real responses with start/finish markers, fetched 2026-11-22. Data © OpenStreetMap contributors, ODbL. */
+/** Real responses with start/finish markers, fetched 2026-11-22 (CTMP again on 2026-11-28, with its venue). Data © OpenStreetMap contributors, ODbL. */
 class StartFinishRealDataTest {
     private fun candidates(resource: String) = Overpass.parse(javaClass.getResource(resource)!!.readText())
 
     @Test
     fun canadianTireMotorsportParkHasItsStartNode() {
         val gp = candidates("/overpass-ctmp.json").first()
-        // The Grand Prix circuit and pit lane, unnamed: its ways are named after corners.
-        assertNull(gp.name)
+        // Its ways are named after corners, so it takes the name of the venue around it.
+        assertEquals("Canadian Tire Motorsport Park", gp.name)
         assertTrue(gp.drivingDirectionKnown)
         assertEquals("name=Start", gp.startFinishTag)
         assertEquals(LatLon(44.054306, -78.6739218), gp.startFinish)

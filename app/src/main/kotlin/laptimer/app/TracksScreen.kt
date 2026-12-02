@@ -52,7 +52,7 @@ import java.io.IOException
 /** A generic name: OSM services ask clients to identify the software, not the person. */
 private const val USER_AGENT = "laptimer-android/0.1"
 
-private val osmClient by lazy { OsmClient(UrlConnectionTransport(USER_AGENT)) }
+val osmClient by lazy { OsmClient(UrlConnectionTransport(USER_AGENT)) }
 
 fun trackStore(context: android.content.Context) = TrackStore(File(context.filesDir, "tracks"))
 
